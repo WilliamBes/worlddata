@@ -3,13 +3,13 @@
 Principe : un chiffre n'est remplacé que s'il est au moins aussi récent et reste plausible.
 Sinon l'ancien est gardé et le cas est écrit dans report.md, que le workflow transforme en alerte.
 """
-import csv, io, json, sys, time, unicodedata, urllib.parse, urllib.request
+import csv, io, json, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).parent
 DATA, STATE, REPORT = ROOT / 'docs/data.json', ROOT / 'leaders.json', ROOT / 'report.md'
-UA = {'User-Agent': 'worlddata-updater/1.0', 'Accept': 'application/json, text/csv, */*'}
+UA = {'User-Agent': 'country-data-updater/1.0 (Python-urllib)', 'Accept': 'application/json, text/csv, */*'}
 
 ratio = lambda lo, hi: lambda old, new: lo <= new / old <= hi if old else True
 diff = lambda d: lambda old, new: abs(new - old) <= d
@@ -34,13 +34,14 @@ CSV = {
     'car': (CO2, 'co2', 1e6, 0, (0, 3e10), ratio(.5, 2)),
     'cah': (CO2, 'co2_per_capita', 1, 2, (0, 80), lambda old, new: abs(new - old) <= max(.5, old * .6)),
 }
-SPARQL = '''SELECT ?iso ?kind ?p ?pLabel ?start WHERE {
- ?c wdt:P298 ?iso .
- { ?c p:P35 ?s . ?s ps:P35 ?p . BIND("hs" AS ?kind) } UNION { ?c p:P6 ?s . ?s ps:P6 ?p . BIND("hg" AS ?kind) }
- ?s a wikibase:BestRank .
+SPARQL = '''SELECT ?iso ?p ?fr ?mul ?en ?start WHERE {
+ ?c wdt:P298 ?iso ; p:%s ?s .
+ ?s ps:%s ?p ; a wikibase:BestRank .
  FILTER NOT EXISTS { ?s pq:P582 ?end }
  OPTIONAL { ?s pq:P580 ?start }
- SERVICE wikibase:label { bd:serviceParam wikibase:language "fr,mul,en" . }
+ OPTIONAL { ?p rdfs:label ?fr . FILTER(LANG(?fr) = "fr") }
+ OPTIONAL { ?p rdfs:label ?mul . FILTER(LANG(?mul) = "mul") }
+ OPTIONAL { ?p rdfs:label ?en . FILTER(LANG(?en) = "en") }
 }'''
 MAX_LEADERS = 8   # au-delà, on suspecte un problème de source et on ne change rien
 
@@ -55,10 +56,15 @@ def get(url, tries=3):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
                 return r.read()
-        except Exception:
+        except Exception as e:
+            print(f'Essai {i + 1} raté ({why(e)}) : {url[:60]}', e.read()[:300] if isinstance(e, urllib.error.HTTPError) else '')
             if i == tries - 1:
                 raise
             time.sleep(10 * (i + 1))
+
+
+def why(e):
+    return f'erreur {e.code}' if isinstance(e, urllib.error.HTTPError) else type(e).__name__
 
 
 def bank(code):
@@ -116,13 +122,13 @@ def merge(rows, key, new, nd, bounds, plausible, log, alert):
 
 
 def wikidata():
-    d = json.loads(get('https://query.wikidata.org/sparql?' + urllib.parse.urlencode({'query': SPARQL, 'format': 'json'})))
     out = {}
-    for b in d['results']['bindings']:
-        k = b['iso']['value'] + '.' + b['kind']['value']
-        q = b['p']['value'].rsplit('/', 1)[-1]
-        name = b['pLabel']['value'].strip()
-        out.setdefault(k, {})[q] = (name if clean(name) else '', b.get('start', {}).get('value', '')[:4])
+    for kind, prop in (('hs', 'P35'), ('hg', 'P6')):
+        url = 'https://query.wikidata.org/sparql?' + urllib.parse.urlencode({'query': SPARQL % (prop, prop), 'format': 'json'})
+        for b in json.loads(get(url))['results']['bindings']:
+            name = next((b[x]['value'].strip() for x in ('fr', 'mul', 'en') if x in b), '')
+            q = b['p']['value'].rsplit('/', 1)[-1]
+            out.setdefault(b['iso']['value'] + '.' + kind, {})[q] = (name if clean(name) else '', b.get('start', {}).get('value', '')[:4])
     return out
 
 
@@ -192,7 +198,7 @@ def main():
         try:
             merge(C, key, bank(code), nd, b, ok, log, alert)
         except Exception as e:
-            alert.append(f'{key} : téléchargement impossible ({type(e).__name__}), série gardée.')
+            alert.append(f'{key} : téléchargement impossible ({why(e)}), série gardée.')
     files = {}
     for key, (url, col, mul, nd, b, ok) in CSV.items():
         try:
@@ -200,12 +206,12 @@ def main():
                 files[url] = get(url).decode('utf-8')
             merge(C, key, owid(files[url], col, mul), nd, b, ok, log, alert)
         except Exception as e:
-            alert.append(f'{key} : téléchargement impossible ({type(e).__name__}), série gardée.')
+            alert.append(f'{key} : téléchargement impossible ({why(e)}), série gardée.')
     try:
         if leaders(C, wikidata(), state, log, alert) is not None:   # date affichée seulement si le contrôle a eu lieu
             next(r for r in rows if r['id'] == '_')['d'] = date.today().isoformat()
     except Exception as e:
-        alert.append(f'Dirigeants : téléchargement impossible ({type(e).__name__}), rien n\'est changé.')
+        alert.append(f'Dirigeants : téléchargement impossible ({why(e)}), rien n\'est changé.')
     if len(C) != 195 or any(not o.get('n') or not o.get('hs') for o in C):
         sys.exit('Fichier de données abîmé, rien n\'est enregistré.')
     save(rows)
