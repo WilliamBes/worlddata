@@ -3,13 +3,13 @@
 Principe : un chiffre n'est remplacé que s'il est au moins aussi récent et reste plausible.
 Sinon l'ancien est gardé et le cas est écrit dans report.md, que le workflow transforme en alerte.
 """
-import csv, io, json, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import csv, gzip, io, json, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).parent
 DATA, STATE, REPORT = ROOT / 'docs/data.json', ROOT / 'leaders.json', ROOT / 'report.md'
-UA = {'User-Agent': 'country-data-updater/1.0 (Python-urllib)', 'Accept': 'application/json, text/csv, */*'}
+UA = {'User-Agent': 'country-data-updater/1.0 (Python-urllib)', 'Accept': 'application/json, text/csv, */*', 'Accept-Encoding': 'gzip'}
 
 ratio = lambda lo, hi: lambda old, new: lo <= new / old <= hi if old else True
 diff = lambda d: lambda old, new: abs(new - old) <= d
@@ -47,7 +47,8 @@ def get(url, tries=3):
     for i in range(tries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
-                return r.read()
+                body = r.read()
+                return gzip.decompress(body) if r.headers.get('Content-Encoding') == 'gzip' else body
         except Exception as e:
             http = isinstance(e, urllib.error.HTTPError)
             wait = e.headers.get('Retry-After', '') if http else ''
@@ -119,20 +120,21 @@ def merge(rows, key, new, nd, bounds, plausible, log, alert):
     return len(todo)
 
 
-LIMIT = 480   # secondes accordées à Wikidata, pour ne jamais bloquer le reste
-stats = {'n': 0, 'fin': float('inf')}
+LIMIT = 600   # secondes accordées à Wikidata, pour ne jamais bloquer le reste
+stats = {'n': 0, 'prochaine': 0, 'fin': float('inf')}
 
 
 def wiki(**args):
     for i in range(4):
         if time.time() > stats['fin']:
             raise TimeoutError
+        time.sleep(max(0, stats['prochaine'] - time.time()))
+        stats['prochaine'] = time.time() + 7   # Wikidata accepte environ 10 demandes par minute
         stats['n'] += 1
-        if stats['n'] % 50 == 1:
+        if stats['n'] % 10 == 1:
             print(time.strftime('%H:%M:%S'), 'Wikidata, demande', stats['n'], flush=True)
         d = json.loads(get(WIKI + urllib.parse.urlencode(args)))
         if 'error' not in d:
-            time.sleep(.2)
             return d
         if d['error'].get('code') != 'maxlag':
             break
@@ -159,7 +161,7 @@ def chunks(items, n=50):
 
 
 def country_ids(state):
-    """Identifiant Wikidata de chaque pays, vérifié par son code ISO puis gardé dans leaders.json."""
+    """Identifiant Wikidata de chaque pays, trouvé une fois puis gardé dans leaders.json."""
     known = state.setdefault('pays', {})
     todo = {t: i for i, t in json.loads((ROOT / 'countries.json').read_text('utf-8')).items() if i not in known}
     for part in chunks(todo):
@@ -167,10 +169,8 @@ def country_ids(state):
         for q, e in d['entities'].items():
             iso = todo.get(e.get('sitelinks', {}).get('enwiki', {}).get('title'))
             if iso:
-                codes = wiki(action='wbgetclaims', entity=q, property='P298')['claims'].get('P298', [])
-                if any(c['mainsnak'].get('datavalue', {}).get('value') == iso for c in codes):
-                    known[iso] = q
-    lost = [i for i in todo.values() if i not in known]
+                known[iso] = q
+    lost = [t for t, i in todo.items() if i not in known]
     if lost:
         print('Pays introuvables sur Wikidata :', ', '.join(lost))
     return known
@@ -178,12 +178,19 @@ def country_ids(state):
 
 def wikidata(state):
     stats['fin'] = time.time() + LIMIT
-    found, names = {}, {}
-    for iso, q in country_ids(state).items():
-        for kind, prop in (('hs', 'P35'), ('hg', 'P6')):
-            people = current(wiki(action='wbgetclaims', entity=q, property=prop)['claims'].get(prop, []))
-            if people:
-                found[f'{iso}.{kind}'] = people
+    found, names, known = {}, {}, country_ids(state)
+    iso_of = {q: i for i, q in known.items()}
+    for part in chunks(iso_of, 10):
+        for q, e in wiki(action='wbgetentities', ids='|'.join(part), props='claims')['entities'].items():
+            iso, claims = iso_of.get(q), e.get('claims', {})
+            if not any(c['mainsnak'].get('datavalue', {}).get('value') == iso for c in claims.get('P298', [])):
+                print('Code ISO différent, pays ignoré :', iso, q)
+                known.pop(iso, None)
+                continue
+            for kind, prop in (('hs', 'P35'), ('hg', 'P6')):
+                people = current(claims.get(prop, []))
+                if people:
+                    found[f'{iso}.{kind}'] = people
     for part in chunks(sorted({q for people in found.values() for q in people})):
         for q, e in wiki(action='wbgetentities', ids='|'.join(part), props='labels', languages='fr|mul|en')['entities'].items():
             lab = e.get('labels', {})
