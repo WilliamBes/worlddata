@@ -199,6 +199,14 @@ def wikidata(state):
     return {k: {q: (names.get(q, ''), start) for q, start in people.items()} for k, people in found.items()}
 
 
+YEAR = {'hs': 'sy', 'hg': 'gy'}
+
+
+def words(name):
+    plain = ''.join(ch for ch in unicodedata.normalize('NFD', name.lower()) if not unicodedata.combining(ch))
+    return {w for w in re.split(r'[^a-z]+', plain) if len(w) > 3}
+
+
 def leaders(rows, now, state, log, alert):
     """Un dirigeant ne change que si Wikidata donne le même nouveau nom deux passages de suite."""
     ids = {o['id']: o for o in rows}
@@ -214,9 +222,10 @@ def leaders(rows, now, state, log, alert):
         qs = sorted(people)
         if k not in seen:
             seen[k] = qs
-            names = [p[0] for p in people.values()]
-            if ids[c].get(kind) not in names:
-                log.append(f"{ids[c]['n']} ({kind}) : la fiche dit {ids[c].get(kind)}, Wikidata dit {', '.join(names)}.")
+            mine, my = ids[c].get(kind), ids[c].get(YEAR[kind])
+            newer = [f'{n} ({y})' for n, y in people.values() if y.isdigit() and int(y) > (my or 9999)]
+            if mine and newer:
+                log.append(f"{ids[c]['n']} : la fiche dit {mine} ({my}), Wikidata dit {', '.join(newer)}.")
         elif qs == seen[k]:
             wait.pop(k, None)
         elif wait.get(k) != qs:
@@ -234,14 +243,20 @@ def leaders(rows, now, state, log, alert):
         name, year = people[qs[0]]
         del wait[k]
         seen[k] = qs
-        if kind == 'hg' and not o.get('hg'):
-            alert.append(f"{o['n']} : Wikidata indique {name} chef du gouvernement, alors que la fiche n'en affiche pas. À vérifier.")
+        old, my = o.get(kind), o.get(YEAR[kind])
+        job = 'chef de l’État' if kind == 'hs' else 'chef du gouvernement'
+        if kind == 'hg' and not old:
+            if people.keys() != now.get(c + '.hs', {}).keys():   # sinon, c'est le président qui dirige le gouvernement
+                alert.append(f"{o['n']} : Wikidata indique {name or 'un nouveau nom'} chef du gouvernement, alors que la fiche n'en affiche pas. À vérifier.")
         elif len(qs) > 1 or not name:
             alert.append(f"{o['n']} : plusieurs dirigeants ou nom manquant ({', '.join(p[0] for p in people.values())}). À vérifier à la main.")
-        elif o[kind] != name:
-            alert.append(f"{o['n']} : {o[kind]} remplacé par {name} ({'chef de l’État' if kind == 'hs' else 'chef du gouvernement'}). À relire.")
-            o[kind] = name
-            o['sy' if kind == 'hs' else 'gy'] = int(year) if year.isdigit() else None
+        elif old == name or (year.isdigit() and int(year) == my and words(old) & words(name)):
+            pass   # même personne, orthographe différente
+        elif not year.isdigit() or (my and int(year) < my):
+            alert.append(f"{o['n']} : Wikidata indique {name} ({job}, depuis {year or '?'}), la fiche dit {old} (depuis {my or '?'}). Plus ancien ou sans date : rien n'est changé.")
+        else:
+            alert.append(f"{o['n']} : {old} remplacé par {name} ({job}). À relire.")
+            o[kind], o[YEAR[kind]] = name, int(year)
             n += 1
     return n
 

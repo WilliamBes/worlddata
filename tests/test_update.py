@@ -66,6 +66,20 @@ class Dirigeants(unittest.TestCase):
             u.leaders(C, s, st, [], [])
         self.assertTrue(all(o['hs'] == 'Ancien' for o in C))
 
+    def test_plus_ancien_refuse(self):
+        for an in ('2015', ''):
+            C, st, al = pays(), {}, []
+            for s in (self.src(), *[self.src(P03_hs={'Q9': ('Prédécesseur', an)})] * 2):
+                u.leaders(C, s, st, [], al)
+            self.assertEqual(C[3]['hs'], 'Ancien'); self.assertEqual(len(al), 1)
+
+    def test_meme_personne(self):
+        C, st, al = pays(), {}, []
+        C[3]['hs'] = 'Vahagn Khatchatourian'
+        for s in (self.src(), *[self.src(P03_hs={'Q9': ('Vahagn Khatchatrian', '2020')})] * 2):
+            u.leaders(C, s, st, [], al)
+        self.assertEqual(C[3]['hs'], 'Vahagn Khatchatourian'); self.assertEqual(al, [])
+
     def test_plusieurs(self):
         C, st, al = pays(), {}, []
         new = self.src(P03_hs={'Q8': ('A', '2026'), 'Q9': ('B', '2026')})
