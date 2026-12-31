@@ -3,7 +3,7 @@
 Principe : un chiffre n'est remplacé que s'il est au moins aussi récent et reste plausible.
 Sinon l'ancien est gardé et le cas est écrit dans report.md, que le workflow transforme en alerte.
 """
-import csv, io, json, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
+import csv, io, json, re, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from datetime import date
 from pathlib import Path
 
@@ -57,10 +57,13 @@ def get(url, tries=3):
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
                 return r.read()
         except Exception as e:
-            print(f'Essai {i + 1} raté ({why(e)}) : {url[:60]}', e.read()[:300] if isinstance(e, urllib.error.HTTPError) else '')
+            http = isinstance(e, urllib.error.HTTPError)
+            wait = e.headers.get('Retry-After', '') if http else ''
+            text = re.sub(r'<style.*?</style>|<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'), flags=re.S) if http else ''
+            print(f'Essai {i + 1} raté ({why(e)}, attendre {wait or "-"}) : {url[:45]}', ' '.join(text.split())[:700])
             if i == tries - 1:
                 raise
-            time.sleep(10 * (i + 1))
+            time.sleep(min(max(int(wait) if wait.isdigit() else 0, 10 * (i + 1)), 300))   # respecte le délai demandé par le site
 
 
 def why(e):
