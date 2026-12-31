@@ -34,15 +34,7 @@ CSV = {
     'car': (CO2, 'co2', 1e6, 0, (0, 3e10), ratio(.5, 2)),
     'cah': (CO2, 'co2_per_capita', 1, 2, (0, 80), lambda old, new: abs(new - old) <= max(.5, old * .6)),
 }
-SPARQL = '''SELECT ?iso ?p ?fr ?mul ?en ?start WHERE {
- ?c wdt:P298 ?iso ; p:%s ?s .
- ?s ps:%s ?p ; a wikibase:BestRank .
- FILTER NOT EXISTS { ?s pq:P582 ?end }
- OPTIONAL { ?s pq:P580 ?start }
- OPTIONAL { ?p rdfs:label ?fr . FILTER(LANG(?fr) = "fr") }
- OPTIONAL { ?p rdfs:label ?mul . FILTER(LANG(?mul) = "mul") }
- OPTIONAL { ?p rdfs:label ?en . FILTER(LANG(?en) = "en") }
-}'''
+WIKI = 'https://www.wikidata.org/w/api.php?format=json&maxlag=5&'
 MAX_LEADERS = 8   # au-delà, on suspecte un problème de source et on ne change rien
 
 
@@ -124,15 +116,67 @@ def merge(rows, key, new, nd, bounds, plausible, log, alert):
     return len(todo)
 
 
-def wikidata():
+def wiki(**args):
+    for i in range(4):
+        d = json.loads(get(WIKI + urllib.parse.urlencode(args)))
+        if 'error' not in d:
+            time.sleep(.2)
+            return d
+        if d['error'].get('code') != 'maxlag':
+            break
+        time.sleep(30)
+    raise ValueError(d['error'].get('code'))
+
+
+def current(claims):
+    """Personnes en poste : meilleur rang, sans date de fin."""
+    best = [c for c in claims if c['rank'] == 'preferred'] or [c for c in claims if c['rank'] == 'normal']
     out = {}
-    for kind, prop in (('hs', 'P35'), ('hg', 'P6')):
-        url = 'https://query.wikidata.org/sparql?' + urllib.parse.urlencode({'query': SPARQL % (prop, prop), 'format': 'json'})
-        for b in json.loads(get(url))['results']['bindings']:
-            name = next((b[x]['value'].strip() for x in ('fr', 'mul', 'en') if x in b), '')
-            q = b['p']['value'].rsplit('/', 1)[-1]
-            out.setdefault(b['iso']['value'] + '.' + kind, {})[q] = (name if clean(name) else '', b.get('start', {}).get('value', '')[:4])
+    for c in best:
+        q = c.get('qualifiers', {})
+        if 'P582' in q or c['mainsnak'].get('snaktype') != 'value':
+            continue
+        start = q.get('P580', [{}])[0].get('datavalue', {}).get('value', {}).get('time', '')
+        out[c['mainsnak']['datavalue']['value']['id']] = start[1:5]
     return out
+
+
+def chunks(items, n=50):
+    items = list(items)
+    return [items[i:i + n] for i in range(0, len(items), n)]
+
+
+def country_ids(state):
+    """Identifiant Wikidata de chaque pays, vérifié par son code ISO puis gardé dans leaders.json."""
+    known = state.setdefault('pays', {})
+    todo = {t: i for i, t in json.loads((ROOT / 'countries.json').read_text('utf-8')).items() if i not in known}
+    for part in chunks(todo):
+        d = wiki(action='wbgetentities', sites='enwiki', titles='|'.join(part), props='sitelinks', sitefilter='enwiki')
+        for q, e in d['entities'].items():
+            iso = todo.get(e.get('sitelinks', {}).get('enwiki', {}).get('title'))
+            if iso:
+                codes = wiki(action='wbgetclaims', entity=q, property='P298')['claims'].get('P298', [])
+                if any(c['mainsnak'].get('datavalue', {}).get('value') == iso for c in codes):
+                    known[iso] = q
+    lost = [i for i in todo.values() if i not in known]
+    if lost:
+        print('Pays introuvables sur Wikidata :', ', '.join(lost))
+    return known
+
+
+def wikidata(state):
+    found, names = {}, {}
+    for iso, q in country_ids(state).items():
+        for kind, prop in (('hs', 'P35'), ('hg', 'P6')):
+            people = current(wiki(action='wbgetclaims', entity=q, property=prop)['claims'].get(prop, []))
+            if people:
+                found[f'{iso}.{kind}'] = people
+    for part in chunks(sorted({q for people in found.values() for q in people})):
+        for q, e in wiki(action='wbgetentities', ids='|'.join(part), props='labels', languages='fr|mul|en')['entities'].items():
+            lab = e.get('labels', {})
+            name = next((lab[x]['value'].strip() for x in ('fr', 'mul', 'en') if x in lab), '')
+            names[q] = name if clean(name) else ''
+    return {k: {q: (names.get(q, ''), start) for q, start in people.items()} for k, people in found.items()}
 
 
 def leaders(rows, now, state, log, alert):
@@ -211,7 +255,7 @@ def main():
         except Exception as e:
             alert.append(f'{key} : téléchargement impossible ({why(e)}), série gardée.')
     try:
-        if leaders(C, wikidata(), state, log, alert) is not None:   # date affichée seulement si le contrôle a eu lieu
+        if leaders(C, wikidata(state), state, log, alert) is not None:   # date affichée seulement si le contrôle a eu lieu
             next(r for r in rows if r['id'] == '_')['d'] = date.today().isoformat()
     except Exception as e:
         alert.append(f'Dirigeants : téléchargement impossible ({why(e)}), rien n\'est changé.')

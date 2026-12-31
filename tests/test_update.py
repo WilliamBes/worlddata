@@ -74,6 +74,15 @@ class Dirigeants(unittest.TestCase):
         self.assertEqual(C[3]['hs'], 'Ancien'); self.assertEqual(len(al), 1)
 
 
+class Wikidata(unittest.TestCase):
+    def test_en_poste(self):
+        def c(q, rank='normal', **quals):
+            return {'rank': rank, 'mainsnak': {'snaktype': 'value', 'datavalue': {'value': {'id': q}}},
+                    'qualifiers': {p: [{'datavalue': {'value': {'time': f'+{y}-01-01T00:00:00Z'}}}] for p, y in quals.items()}}
+        self.assertEqual(u.current([c('Q1', P580=2010, P582=2017), c('Q2', P580=2017)]), {'Q2': '2017'})
+        self.assertEqual(u.current([c('Q1'), c('Q2', 'preferred', P580=2024), c('Q3', 'deprecated')]), {'Q2': '2024'})
+
+
 class Noms(unittest.TestCase):
     def test_filtre(self):
         for ok in ('Gitanas Nausėda', "Mia Mottley", 'Tô Lâm', 'Charles III', 'Yoweri K. Museveni'):
