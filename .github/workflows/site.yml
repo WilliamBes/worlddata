@@ -3,6 +3,8 @@ on:
   push: {branches: [dev]}
   schedule: [{cron: '17 5 * * 1'}]   # chaque lundi matin
   workflow_dispatch:
+    inputs:
+      partie: {description: 'Que mettre à jour ?', type: choice, options: [tout, dirigeants], default: tout}
 permissions: {contents: write, pages: write, id-token: write, issues: write}
 concurrency: {group: site, cancel-in-progress: false}
 jobs:
@@ -19,7 +21,8 @@ jobs:
         run: python -m unittest discover -s tests
       - name: Mise à jour des données
         if: github.event_name != 'push'
-        run: python update.py | tee -a "$GITHUB_STEP_SUMMARY"
+        env: {PARTIE: '${{ inputs.partie }}', PYTHONUNBUFFERED: '1'}
+        run: python update.py $PARTIE | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Enregistrement
         if: github.event_name != 'push'
         run: |

@@ -52,10 +52,13 @@ def get(url, tries=3):
             http = isinstance(e, urllib.error.HTTPError)
             wait = e.headers.get('Retry-After', '') if http else ''
             text = re.sub(r'<style.*?</style>|<[^>]+>|\s+', ' ', e.read().decode('utf-8', 'replace'), flags=re.S) if http else ''
-            print(f'Essai {i + 1} raté ({why(e)}, attendre {wait or "-"}) : {url[:45]}', ' '.join(text.split())[:700])
+            print(f'Essai {i + 1} raté ({why(e)}, attendre {wait or "-"}) : {url[:45]}', ' '.join(text.split())[:700], flush=True)
             if i == tries - 1:
                 raise
-            time.sleep(min(max(int(wait) if wait.isdigit() else 0, 10 * (i + 1)), 300))   # respecte le délai demandé par le site
+            wait = max(int(wait) if wait.isdigit() else 0, 10 * (i + 1))
+            if wait > 120:   # le site demande une longue pause : on réessaiera la semaine suivante
+                raise
+            time.sleep(wait)   # respecte le délai demandé par le site
 
 
 def why(e):
@@ -116,8 +119,17 @@ def merge(rows, key, new, nd, bounds, plausible, log, alert):
     return len(todo)
 
 
+LIMIT = 480   # secondes accordées à Wikidata, pour ne jamais bloquer le reste
+stats = {'n': 0, 'fin': float('inf')}
+
+
 def wiki(**args):
     for i in range(4):
+        if time.time() > stats['fin']:
+            raise TimeoutError
+        stats['n'] += 1
+        if stats['n'] % 50 == 1:
+            print(time.strftime('%H:%M:%S'), 'Wikidata, demande', stats['n'], flush=True)
         d = json.loads(get(WIKI + urllib.parse.urlencode(args)))
         if 'error' not in d:
             time.sleep(.2)
@@ -165,6 +177,7 @@ def country_ids(state):
 
 
 def wikidata(state):
+    stats['fin'] = time.time() + LIMIT
     found, names = {}, {}
     for iso, q in country_ids(state).items():
         for kind, prop in (('hs', 'P35'), ('hg', 'P6')):
@@ -241,13 +254,14 @@ def main():
     rows, log, alert = load(), [], []
     C = [r for r in rows if r['id'] != '_']
     state = json.loads(STATE.read_text('utf-8')) if STATE.exists() else {}
-    for key, (code, nd, b, ok) in BANK.items():
+    only = 'dirigeants' in sys.argv[1:]
+    for key, (code, nd, b, ok) in ({} if only else BANK).items():
         try:
             merge(C, key, bank(code), nd, b, ok, log, alert)
         except Exception as e:
             alert.append(f'{key} : téléchargement impossible ({why(e)}), série gardée.')
     files = {}
-    for key, (url, col, mul, nd, b, ok) in CSV.items():
+    for key, (url, col, mul, nd, b, ok) in ({} if only else CSV).items():
         try:
             if url not in files:
                 files[url] = get(url).decode('utf-8')
