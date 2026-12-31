@@ -1,0 +1,218 @@
+"""Met à jour docs/data.json sans IA. Bibliothèque standard uniquement.
+
+Principe : un chiffre n'est remplacé que s'il est au moins aussi récent et reste plausible.
+Sinon l'ancien est gardé et le cas est écrit dans report.md, que le workflow transforme en alerte.
+"""
+import csv, io, json, sys, time, unicodedata, urllib.parse, urllib.request
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).parent
+DATA, STATE, REPORT = ROOT / 'docs/data.json', ROOT / 'leaders.json', ROOT / 'report.md'
+UA = {'User-Agent': 'worlddata-updater/1.0', 'Accept': 'application/json, text/csv, */*'}
+
+ratio = lambda lo, hi: lambda old, new: lo <= new / old <= hi if old else True
+diff = lambda d: lambda old, new: abs(new - old) <= d
+# clé : (indicateur Banque mondiale, décimales, bornes absolues, variation admise)
+BANK = {
+    'pop': ('SP.POP.TOTL', 0, (500, 3e9), ratio(.85, 1.15)),
+    'gdp': ('NY.GDP.MKTP.CD', 0, (1e6, 1e14), ratio(.5, 2)),
+    'pc': ('NY.GDP.PCAP.CD', 0, (50, 5e5), ratio(.5, 2)),
+    'esp': ('SP.DYN.LE00.IN', 1, (30, 95), diff(6)),
+    'inf': ('FP.CPI.TOTL.ZG', 1, (-20, 2000), lambda old, new: abs(new - old) <= max(15, abs(old))),
+    'dmi': ('MS.MIL.XPND.CD', 0, (1e4, 3e12), ratio(.4, 2.5)),
+    'dmp': ('MS.MIL.XPND.GD.ZS', 2, (0.001, 60), lambda old, new: abs(new - old) <= max(1.5, old * .6)),
+    'eff': ('MS.MIL.TOTL.P1', 0, (10, 5e6), ratio(.4, 2.5)),
+}
+# clé : (fichier, colonne, multiplicateur, décimales, bornes, variation admise)
+OWID = 'https://raw.githubusercontent.com/owid/%s'
+ENERGY, CO2 = OWID % 'energy-data/master/owid-energy-data.csv', OWID % 'co2-data/master/owid-co2-data.csv'
+CSV = {
+    'ele': (ENERGY, 'electricity_generation', 1e9, 0, (0, 3e13), ratio(.5, 2)),
+    'elh': (ENERGY, 'per_capita_electricity', 1, 0, (0, 1e5), ratio(.5, 2)),
+    'elb': (ENERGY, 'low_carbon_share_elec', 1, 1, (0, 100), diff(35)),
+    'car': (CO2, 'co2', 1e6, 0, (0, 3e10), ratio(.5, 2)),
+    'cah': (CO2, 'co2_per_capita', 1, 2, (0, 80), lambda old, new: abs(new - old) <= max(.5, old * .6)),
+}
+SPARQL = '''SELECT ?iso ?kind ?p ?pLabel ?start WHERE {
+ ?c wdt:P298 ?iso .
+ { ?c p:P35 ?s . ?s ps:P35 ?p . BIND("hs" AS ?kind) } UNION { ?c p:P6 ?s . ?s ps:P6 ?p . BIND("hg" AS ?kind) }
+ ?s a wikibase:BestRank .
+ FILTER NOT EXISTS { ?s pq:P582 ?end }
+ OPTIONAL { ?s pq:P580 ?start }
+ SERVICE wikibase:label { bd:serviceParam wikibase:language "fr,mul,en" . }
+}'''
+MAX_LEADERS = 8   # au-delà, on suspecte un problème de source et on ne change rien
+
+
+def clean(name):
+    """Lettres et ponctuation simple seulement : jamais de code HTML ni de mention."""
+    return 1 < len(name) <= 60 and all(ch.isalpha() or unicodedata.combining(ch) or ch in " .,'’ʻʼ()-" for ch in name)
+
+
+def get(url, tries=3):
+    for i in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120) as r:
+                return r.read()
+        except Exception:
+            if i == tries - 1:
+                raise
+            time.sleep(10 * (i + 1))
+
+
+def bank(code):
+    y = date.today().year
+    d = json.loads(get(f'https://api.worldbank.org/v2/country/all/indicator/{code}?format=json&per_page=20000&date={y - 7}:{y}'))
+    if d[0]['pages'] != 1:
+        raise ValueError('réponse incomplète')
+    out = {}
+    for r in d[1]:
+        c, v, t = r['countryiso3code'], r['value'], int(r['date'])
+        if c and v is not None and (c not in out or t > out[c][1]):
+            out[c] = (v, t)
+    return out
+
+
+def owid(text, col, mul):
+    out, lo = {}, date.today().year - 5
+    for r in csv.DictReader(io.StringIO(text)):
+        c, t = r['iso_code'], int(r['year'])
+        if len(c) == 3 and t >= lo and r[col] and (c not in out or t > out[c][1]):
+            out[c] = (float(r[col]) * mul, t)
+    return out
+
+
+def merge(rows, key, new, nd, bounds, plausible, log, alert):
+    """Applique une série. Renvoie le nombre de valeurs changées."""
+    have = [o for o in rows if key in o and o[key]]
+    if len([o for o in have if o['id'] in new]) < .8 * len(have):
+        alert.append(f'{key} : la source ne couvre plus assez de pays, série gardée telle quelle.')
+        return 0
+    todo, odd = [], []
+    for o in rows:
+        if o['id'] not in new:
+            continue
+        v, t = new[o['id']]
+        v = round(v, nd) if nd else round(v)
+        old = o.get(key)
+        if key in ('dmi', 'dmp', 'eff') and v == 0:
+            continue
+        if old and (t < old[1] or [v, t] == old):
+            continue
+        if not bounds[0] <= v <= bounds[1] or (old and not plausible(old[0], v)):
+            odd.append(f"{key}, {o['n']} : {old[0] if old else 'rien'} ({old[1] if old else '-'}) deviendrait {v} ({t}), ancien gardé.")
+            continue
+        todo.append((o, [v, t]))
+    if len(odd) > max(5, .1 * len(have)):
+        alert.append(f'{key} : {len(odd)} valeurs aberrantes, série entière gardée telle quelle.')
+        return 0
+    alert += odd
+    for o, w in todo:
+        o[key] = w
+    if todo:
+        log.append(f'{key} : {len(todo)} pays mis à jour.')
+    return len(todo)
+
+
+def wikidata():
+    d = json.loads(get('https://query.wikidata.org/sparql?' + urllib.parse.urlencode({'query': SPARQL, 'format': 'json'})))
+    out = {}
+    for b in d['results']['bindings']:
+        k = b['iso']['value'] + '.' + b['kind']['value']
+        q = b['p']['value'].rsplit('/', 1)[-1]
+        name = b['pLabel']['value'].strip()
+        out.setdefault(k, {})[q] = (name if clean(name) else '', b.get('start', {}).get('value', '')[:4])
+    return out
+
+
+def leaders(rows, now, state, log, alert):
+    """Un dirigeant ne change que si Wikidata donne le même nouveau nom deux passages de suite."""
+    ids = {o['id']: o for o in rows}
+    seen, wait = state.setdefault('vu', {}), state.setdefault('attente', {})
+    if len([k for k in seen if k in now]) < .9 * len(seen):
+        alert.append('Dirigeants : réponse de Wikidata incomplète, rien n\'est changé.')
+        return None
+    ready = []
+    for k, people in now.items():
+        c, kind = k.split('.')
+        if c not in ids:
+            continue
+        qs = sorted(people)
+        if k not in seen:
+            seen[k] = qs
+            names = [p[0] for p in people.values()]
+            if ids[c].get(kind) not in names:
+                log.append(f"{ids[c]['n']} ({kind}) : la fiche dit {ids[c].get(kind)}, Wikidata dit {', '.join(names)}.")
+        elif qs == seen[k]:
+            wait.pop(k, None)
+        elif wait.get(k) != qs:
+            wait[k] = qs
+            log.append(f"{ids[c]['n']} : changement repéré ({', '.join(p[0] for p in people.values())}), à confirmer au prochain passage.")
+        else:
+            ready.append((k, qs))
+    if len(ready) > MAX_LEADERS:
+        alert.append(f'Dirigeants : {len(ready)} changements d\'un coup, c\'est suspect, rien n\'est changé.')
+        return None
+    n = 0
+    for k, qs in ready:
+        c, kind = k.split('.')
+        o, people = ids[c], now[k]
+        name, year = people[qs[0]]
+        del wait[k]
+        seen[k] = qs
+        if kind == 'hg' and not o.get('hg'):
+            alert.append(f"{o['n']} : Wikidata indique {name} chef du gouvernement, alors que la fiche n'en affiche pas. À vérifier.")
+        elif len(qs) > 1 or not name:
+            alert.append(f"{o['n']} : plusieurs dirigeants ou nom manquant ({', '.join(p[0] for p in people.values())}). À vérifier à la main.")
+        elif o[kind] != name:
+            alert.append(f"{o['n']} : {o[kind]} remplacé par {name} ({'chef de l’État' if kind == 'hs' else 'chef du gouvernement'}). À relire.")
+            o[kind] = name
+            o['sy' if kind == 'hs' else 'gy'] = int(year) if year.isdigit() else None
+            n += 1
+    return n
+
+
+def load():
+    return json.loads(DATA.read_text('utf-8'))
+
+
+def save(rows):
+    text = '[\n' + ',\n'.join(json.dumps(r, ensure_ascii=False, separators=(',', ':')) for r in rows) + '\n]'
+    tmp = DATA.with_suffix('.tmp')
+    tmp.write_text(text, 'utf-8')
+    tmp.replace(DATA)
+
+
+def main():
+    rows, log, alert = load(), [], []
+    C = [r for r in rows if r['id'] != '_']
+    state = json.loads(STATE.read_text('utf-8')) if STATE.exists() else {}
+    for key, (code, nd, b, ok) in BANK.items():
+        try:
+            merge(C, key, bank(code), nd, b, ok, log, alert)
+        except Exception as e:
+            alert.append(f'{key} : téléchargement impossible ({type(e).__name__}), série gardée.')
+    files = {}
+    for key, (url, col, mul, nd, b, ok) in CSV.items():
+        try:
+            if url not in files:
+                files[url] = get(url).decode('utf-8')
+            merge(C, key, owid(files[url], col, mul), nd, b, ok, log, alert)
+        except Exception as e:
+            alert.append(f'{key} : téléchargement impossible ({type(e).__name__}), série gardée.')
+    try:
+        if leaders(C, wikidata(), state, log, alert) is not None:   # date affichée seulement si le contrôle a eu lieu
+            next(r for r in rows if r['id'] == '_')['d'] = date.today().isoformat()
+    except Exception as e:
+        alert.append(f'Dirigeants : téléchargement impossible ({type(e).__name__}), rien n\'est changé.')
+    if len(C) != 195 or any(not o.get('n') or not o.get('hs') for o in C):
+        sys.exit('Fichier de données abîmé, rien n\'est enregistré.')
+    save(rows)
+    STATE.write_text(json.dumps(state, ensure_ascii=False, indent=1, sort_keys=True), 'utf-8')
+    REPORT.write_text(('\n'.join('- ' + a for a in alert) + '\n') if alert else '', 'utf-8')
+    print('\n'.join(['Changements :', *(log or ['aucun']), '', 'À vérifier :', *(alert or ['rien'])]))
+
+
+if __name__ == '__main__':
+    main()
